@@ -1,0 +1,6 @@
+{
+  "name": "Svara Studio",
+  "description": "Free zero-API voice studio to record voice profiles, analyze vocal tone, read scripts with teleprompter or on-device speech, apply studio mastering, and download WAV voiceovers.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": []
+}
