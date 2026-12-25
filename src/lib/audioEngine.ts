@@ -527,51 +527,6 @@ export function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
 }
 
-export function generateLocalPythonClonerScript(
-  scriptText: string,
-  language: string,
-  sampleFileName = 'my_voice.wav',
-): string {
-  const safeLang = language.startsWith('hi') ? 'hi' : 'en';
-  const escapedScript = scriptText.replace(/"""/g, '\\"\\"\\"').trim() || 'Hello, this is my voiceover generated for free.';
-
-  return `"""
-Svara Studio — 100% Free Local Neural Voice Cloning Script (Zero API Cost)
-Uses open-source Coqui XTTS-v2 running locally on your computer or free Google Colab.
-
-Setup (run once in terminal):
-  pip install TTS torch
-
-Place your exported voice sample next to this file as:
-  ${sampleFileName}
-
-Then run:
-  python clone_voice.py
-"""
-
-from TTS.api import TTS
-
-SCRIPT_TEXT = """${escapedScript}"""
-
-LANGUAGE = "${safeLang}"  # 'hi' for Hindi, 'en' for English
-SPEAKER_WAV = "${sampleFileName}"
-OUTPUT_WAV = "voiceover_output.wav"
-
-print("Loading free local XTTS-v2 model (first run downloads weights once)...")
-tts = TTS("tts_models/multilingual/multi-dataset/xtts_v2")
-
-print("Generating voiceover in your voice...")
-tts.tts_to_file(
-    text=SCRIPT_TEXT,
-    speaker_wav=SPEAKER_WAV,
-    language=LANGUAGE,
-    file_path=OUTPUT_WAV,
-)
-
-print(f"Done! Your free voiceover is saved to: {OUTPUT_WAV}")
-`;
-}
-
 export function detectScriptLanguage(text: string): 'hi-IN' | 'en-IN' {
   // Check for Devanagari Unicode range
   if (/[\u0900-\u097F]/.test(text)) {

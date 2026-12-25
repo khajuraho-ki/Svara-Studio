@@ -1,12 +1,13 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Cloud,
   Download,
-  FileCode2,
   FileText,
   Loader2,
   Mic,
   Pause,
   Play,
+  SlidersHorizontal,
   Square,
   Upload,
   Volume2,
@@ -19,15 +20,15 @@ import {
   formatClock,
   formatDuration,
   generateSrtContent,
+  masterAudioToWav,
   triggerDownload,
 } from '../lib/audioEngine';
 import {
-  CLONE_ENGINES,
-  generateClonedVoiceover,
-  type CloneEngineId,
-  type CloneProgressEvent,
-  type CloneResult,
-} from '../lib/voiceCloner';
+  generateVoiceOnCloud,
+  testCloudServer,
+  type CloudMode,
+  type CloudProgressEvent,
+} from '../lib/cloudCloner';
 import { COPY, EQ_PRESETS, SAMPLE_SCRIPTS, t } from '../lib/i18n';
 import type {
   EqPreset,
@@ -36,9 +37,11 @@ import type {
   MasteringSettings,
   VoiceProfile,
 } from '../types/studio';
+import { CloudServerModal } from './CloudServerModal';
 import { WaveformView } from './WaveformView';
 
-const CUSTOM_URL_KEY = 'svara_custom_clone_url';
+const CLOUD_URL_KEY = 'svara_cloud_gpu_url_v1';
+const CLOUD_MODE_KEY = 'svara_cloud_mode_v1';
 
 interface StudioViewProps {
   locale: Locale;
@@ -52,8 +55,17 @@ interface StudioViewProps {
   onChangeMastering: (next: MasteringSettings) => void;
   onOpenProfiles: () => void;
   onOpenBooth: () => void;
-  onOpenLocalGuide: () => void;
   onSaveExport: (record: ExportRecord) => Promise<void>;
+}
+
+interface OutputAudioState {
+  title: string;
+  sourceLabel: string;
+  rawBlob: Blob;
+  wavBlob: Blob;
+  durationSec: number;
+  sampleRate: number;
+  waveformPeaks: number[];
 }
 
 export function StudioView({
@@ -68,43 +80,63 @@ export function StudioView({
   onChangeMastering,
   onOpenProfiles,
   onOpenBooth,
-  onOpenLocalGuide,
   onSaveExport,
 }: StudioViewProps) {
   const [systemVoices, setSystemVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [selectedVoiceUri, setSelectedVoiceUri] = useState<string>('');
   const [speechState, setSpeechState] = useState<'idle' | 'speaking' | 'paused'>('idle');
 
-  // Real Zero-Shot Voice Cloning state
-  const [engineId, setEngineId] = useState<CloneEngineId>('chatterbox-multi');
-  const [cloneLang, setCloneLang] = useState<'auto' | 'hi' | 'en'>('auto');
-  const [expressiveness, setExpressiveness] = useState<number>(0.5);
-  const [customUrl, setCustomUrl] = useState<string>(() => {
+  const [cloudMode, setCloudMode] = useState<CloudMode>(() => {
     try {
-      return localStorage.getItem(CUSTOM_URL_KEY) || '';
+      const saved = localStorage.getItem(CLOUD_MODE_KEY);
+      return saved === 'public-chatterbox' ? 'public-chatterbox' : 'custom';
+    } catch {
+      return 'custom';
+    }
+  });
+  const [cloudUrl, setCloudUrl] = useState<string>(() => {
+    try {
+      return localStorage.getItem(CLOUD_URL_KEY) || '';
     } catch {
       return '';
     }
   });
+  const [cloneLang, setCloneLang] = useState<'auto' | 'hi' | 'en'>('auto');
+  const [expressiveness, setExpressiveness] = useState(0.5);
+  const [cloudModalOpen, setCloudModalOpen] = useState(false);
+  const [isTestingUrl, setIsTestingUrl] = useState(false);
+  const [urlTestResult, setUrlTestResult] = useState<{ ok: boolean; message: string } | null>(null);
+
   const [isCloning, setIsCloning] = useState(false);
-  const [cloneProgress, setCloneProgress] = useState<CloneProgressEvent | null>(null);
-  const [cloneError, setCloneError] = useState<string | null>(null);
-  const [clonedResult, setClonedResult] = useState<CloneResult | null>(null);
-  const [isPlayingClone, setIsPlayingClone] = useState(false);
-  const [clonePlayProgress, setClonePlayProgress] = useState(0);
+  const [cloneProgress, setCloneProgress] = useState<CloudProgressEvent | null>(null);
   const [isUploadingQuick, setIsUploadingQuick] = useState(false);
+  const [isTransforming, setIsTransforming] = useState(false);
+  const [statusNote, setStatusNote] = useState<{ text: string; tone: 'info' | 'error' } | null>(null);
+  const [outputAudio, setOutputAudio] = useState<OutputAudioState | null>(null);
+  const [compareMode, setCompareMode] = useState<'mastered' | 'raw'>('mastered');
+  const [isPlayingOut, setIsPlayingOut] = useState(false);
+  const [playProgress, setPlayProgress] = useState(0);
 
   const quickFileInputRef = useRef<HTMLInputElement | null>(null);
-  const cloneAudioRef = useRef<HTMLAudioElement | null>(null);
-  const cloneUrlRef = useRef<string | null>(null);
+  const transformFileInputRef = useRef<HTMLInputElement | null>(null);
+  const audioRef = useRef<HTMLAudioElement | null>(null);
+  const urlRef = useRef<string | null>(null);
 
   useEffect(() => {
     try {
-      localStorage.setItem(CUSTOM_URL_KEY, customUrl);
+      localStorage.setItem(CLOUD_URL_KEY, cloudUrl);
     } catch {
       // ignore storage errors
     }
-  }, [customUrl]);
+  }, [cloudUrl]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CLOUD_MODE_KEY, cloudMode);
+    } catch {
+      // ignore storage errors
+    }
+  }, [cloudMode]);
 
   useEffect(() => {
     if (!('speechSynthesis' in window)) return;
@@ -138,20 +170,20 @@ export function StudioView({
     return () => {
       window.speechSynthesis.removeEventListener('voiceschanged', loadVoices);
       window.speechSynthesis.cancel();
-      stopCloneAudio();
+      stopOutAudio();
     };
   }, []);
 
-  const stopCloneAudio = () => {
-    if (cloneAudioRef.current) {
-      cloneAudioRef.current.pause();
-      cloneAudioRef.current = null;
+  const stopOutAudio = () => {
+    if (audioRef.current) {
+      audioRef.current.pause();
+      audioRef.current = null;
     }
-    if (cloneUrlRef.current) {
-      URL.revokeObjectURL(cloneUrlRef.current);
-      cloneUrlRef.current = null;
+    if (urlRef.current) {
+      URL.revokeObjectURL(urlRef.current);
+      urlRef.current = null;
     }
-    setIsPlayingClone(false);
+    setIsPlayingOut(false);
   };
 
   const wordCount = useMemo(() => {
@@ -171,9 +203,17 @@ export function StudioView({
     return Math.round((wordCount / Math.max(80, effectiveWpm)) * 60 + pauseSec);
   }, [wordCount, script, effectiveWpm, mastering.pauseBetweenLinesMs]);
 
+  const handleTestServer = async (targetUrl = cloudUrl) => {
+    setIsTestingUrl(true);
+    setUrlTestResult(null);
+    const result = await testCloudServer(targetUrl);
+    setUrlTestResult(result);
+    setIsTestingUrl(false);
+  };
+
   const handleQuickUploadVoice = async (file: File | null) => {
     if (!file) return;
-    setCloneError(null);
+    setStatusNote(null);
     setIsUploadingQuick(true);
     try {
       const analysis = await analyzeVoiceAudio(file);
@@ -193,51 +233,73 @@ export function StudioView({
         ),
       };
       await onQuickSaveProfile(profile);
+      setStatusNote({
+        tone: 'info',
+        text:
+          locale === 'hinglish'
+            ? `"${profile.name}" save ho gayi! Ab seedha "Meri Aawaz Mein Voice Banao" dabayein.`
+            : `"${profile.name}" saved locally! Click "Generate in My Voice" to create audio.`,
+      });
     } catch {
-      setCloneError(
-        locale === 'hinglish'
-          ? 'Audio file decode nahi ho payi. Kripya WAV, MP3 ya M4A file upload karein.'
-          : 'Could not read that audio file. Please upload a valid WAV, MP3, M4A, or WebM clip.',
-      );
+      setStatusNote({
+        tone: 'error',
+        text:
+          locale === 'hinglish'
+            ? 'Yeh audio file decode nahi hui. WAV, MP3 ya M4A file upload karein.'
+            : 'Could not decode that audio file. Please select a WAV, MP3, M4A, or WebM clip.',
+      });
     } finally {
       setIsUploadingQuick(false);
     }
   };
 
-  const handleGenerateClone = async (overrideEngine?: CloneEngineId) => {
-    if (!script.trim()) return;
+  const handleGenerateInMyVoice = async (overrideMode?: CloudMode) => {
     if (!activeProfile) {
       onOpenProfiles();
       return;
     }
+    if (!script.trim()) return;
 
-    const chosenEngine = overrideEngine || engineId;
-    if (overrideEngine) setEngineId(overrideEngine);
+    const activeMode = overrideMode || cloudMode;
+    if (overrideMode) setCloudMode(overrideMode);
 
-    stopCloneAudio();
-    setCloneError(null);
-    setClonedResult(null);
-    setClonePlayProgress(0);
+    if (activeMode === 'custom' && !cloudUrl.trim()) {
+      setCloudModalOpen(true);
+      return;
+    }
+
+    stopOutAudio();
+    setPlayProgress(0);
+    setStatusNote(null);
     setIsCloning(true);
 
     try {
-      const result = await generateClonedVoiceover({
+      const result = await generateVoiceOnCloud({
         script,
         profile: activeProfile,
-        engineId: chosenEngine,
-        customUrl,
+        mode: activeMode,
+        customUrl: cloudUrl,
         languageOverride: cloneLang,
         expressiveness,
         mastering,
         onProgress: (ev) => setCloneProgress(ev),
       });
 
-      setClonedResult(result);
+      const title = `${activeProfile.name} — ${script.trim().slice(0, 32)}`;
+      setOutputAudio({
+        title,
+        sourceLabel: result.engineLabel,
+        rawBlob: result.rawWavBlob,
+        wavBlob: result.wavBlob,
+        durationSec: result.durationSec,
+        sampleRate: result.sampleRate,
+        waveformPeaks: result.waveformPeaks,
+      });
+      setCompareMode('mastered');
 
-      // Save automatically to Exports Library
       await onSaveExport({
         id: `exp_${Date.now()}`,
-        title: `${activeProfile.name} — ${script.trim().slice(0, 32)}`,
+        title,
         source: 'cloned-voice',
         voiceProfileId: activeProfile.id,
         voiceProfileName: activeProfile.name,
@@ -250,58 +312,136 @@ export function StudioView({
         waveformPeaks: result.waveformPeaks,
         appliedPreset: mastering.eqPreset,
       });
+
+      setStatusNote({
+        tone: 'info',
+        text:
+          locale === 'hinglish'
+            ? `Done! ${result.chunksGenerated} part(s) aapki aawaz mein ban kar studio-master ho gaye — 0 MB mobile download!`
+            : `Done! ${result.chunksGenerated} clip(s) cloned in your voice on the cloud GPU with 0 MB downloaded to your device.`,
+      });
     } catch (err) {
-      const rawMsg = err instanceof Error ? err.message : String(err);
-      setCloneError(
-        locale === 'hinglish'
-          ? `Free voice clone server abhi busy ya unreachable hai (${rawMsg}). Backup Space try karein, ya 2 minute mein apna free Google Colab link banakar paste karein.`
-          : `The free voice clone server is currently busy or unreachable (${rawMsg}). Try the Backup Space or paste your own free Google Colab server URL.`,
-      );
+      const msg = err instanceof Error ? err.message : String(err);
+      setStatusNote({
+        tone: 'error',
+        text:
+          activeMode === 'custom'
+            ? locale === 'hinglish'
+              ? `Cloud server se connect nahi hua (${msg}). Check karein ki Colab/Kaggle cell chal raha hai aur naya https://xxxx.gradio.live link paste kiya hai.`
+              : `Could not reach your cloud server (${msg}). Make sure your Colab/Kaggle cell is running and paste the active https://xxxx.gradio.live URL.`
+            : locale === 'hinglish'
+              ? `Public free demo abhi busy hai (${msg}). Unlimited aur bina rukawat cloning ke liye "Free Cloud GPU Setup" se apna Colab/Kaggle link banayein.`
+              : `The public demo space is currently busy (${msg}). For unlimited fast cloning, use your own free Colab/Kaggle link.`,
+      });
     } finally {
       setIsCloning(false);
     }
   };
 
-  const togglePlayClone = () => {
-    if (!clonedResult) return;
-    if (isPlayingClone) {
-      stopCloneAudio();
+  const handleTransformAudio = async (file: File | null) => {
+    if (!file) return;
+    stopOutAudio();
+    setPlayProgress(0);
+    setStatusNote(null);
+    setIsTransforming(true);
+    try {
+      const mastered = await masterAudioToWav(
+        file,
+        mastering,
+        activeProfile || undefined,
+      );
+      const cleanTitle = file.name.replace(/\.[^/.]+$/, '').replace(/[_-]+/g, ' ') || 'Voiceover';
+      setOutputAudio({
+        title: cleanTitle,
+        sourceLabel: 'Offline Mastered WAV',
+        rawBlob: file,
+        wavBlob: mastered.wavBlob,
+        durationSec: mastered.durationSec,
+        sampleRate: mastered.sampleRate,
+        waveformPeaks: mastered.waveformPeaks,
+      });
+      setCompareMode('mastered');
+
+      await onSaveExport({
+        id: `exp_${Date.now()}`,
+        title: cleanTitle,
+        source: 'imported-voice',
+        voiceProfileId: activeProfile?.id,
+        voiceProfileName: activeProfile?.name,
+        durationSec: mastered.durationSec,
+        sampleRate: mastered.sampleRate,
+        sizeBytes: mastered.wavBlob.size,
+        createdAt: Date.now(),
+        audioBlob: mastered.wavBlob,
+        scriptText: script,
+        waveformPeaks: mastered.waveformPeaks,
+        appliedPreset: mastering.eqPreset,
+      });
+    } catch {
+      setStatusNote({
+        tone: 'error',
+        text:
+          locale === 'hinglish'
+            ? 'Audio process nahi ho paya. WAV ya MP3 file upload karein.'
+            : 'Could not process that audio file. Please try a WAV, MP3, or M4A clip.',
+      });
+    } finally {
+      setIsTransforming(false);
+    }
+  };
+
+  const handleReapplyFx = async () => {
+    if (!outputAudio) return;
+    stopOutAudio();
+    setIsTransforming(true);
+    try {
+      const mastered = await masterAudioToWav(
+        outputAudio.rawBlob,
+        { ...mastering, pitchSemitones: 0 },
+        activeProfile || undefined,
+      );
+      setOutputAudio({
+        ...outputAudio,
+        wavBlob: mastered.wavBlob,
+        durationSec: mastered.durationSec,
+        sampleRate: mastered.sampleRate,
+        waveformPeaks: mastered.waveformPeaks,
+      });
+      setPlayProgress(0);
+    } finally {
+      setIsTransforming(false);
+    }
+  };
+
+  const togglePlayOut = (mode: 'mastered' | 'raw' = compareMode) => {
+    if (!outputAudio) return;
+    if (isPlayingOut && mode === compareMode) {
+      stopOutAudio();
       return;
     }
-    stopCloneAudio();
-    const url = URL.createObjectURL(clonedResult.wavBlob);
-    cloneUrlRef.current = url;
+    stopOutAudio();
+    setCompareMode(mode);
+    const blob = mode === 'mastered' ? outputAudio.wavBlob : outputAudio.rawBlob;
+    const url = URL.createObjectURL(blob);
+    urlRef.current = url;
     const audio = new Audio(url);
-    cloneAudioRef.current = audio;
-    setIsPlayingClone(true);
+    audioRef.current = audio;
+    setIsPlayingOut(true);
 
     audio.ontimeupdate = () => {
-      if (audio.duration > 0) {
-        setClonePlayProgress(audio.currentTime / audio.duration);
-      }
+      if (audio.duration > 0) setPlayProgress(audio.currentTime / audio.duration);
     };
     audio.onended = () => {
-      setClonePlayProgress(0);
-      stopCloneAudio();
+      setPlayProgress(0);
+      stopOutAudio();
     };
-    audio.play().catch(() => stopCloneAudio());
-  };
-
-  const handleSeekClone = (ratio: number) => {
-    if (cloneAudioRef.current && cloneAudioRef.current.duration > 0) {
-      cloneAudioRef.current.currentTime = cloneAudioRef.current.duration * ratio;
-      setClonePlayProgress(ratio);
-    }
-  };
-
-  const handleDownloadCloneWav = () => {
-    if (!clonedResult) return;
-    const base = (activeProfile?.name || 'my_voice').toLowerCase().replace(/[^a-z0-9]+/g, '_');
-    triggerDownload(clonedResult.wavBlob, `${base}_cloned_voiceover.wav`);
+    audio.play().catch(() => stopOutAudio());
   };
 
   const handlePreviewSpeech = () => {
     if (!script.trim() || !('speechSynthesis' in window)) return;
+    setStatusNote(null);
+
     if (speechState === 'speaking') {
       window.speechSynthesis.pause();
       setSpeechState('paused');
@@ -312,6 +452,7 @@ export function StudioView({
       setSpeechState('speaking');
       return;
     }
+
     window.speechSynthesis.cancel();
     const u = new SpeechSynthesisUtterance(script);
     const chosen = systemVoices.find((v) => v.voiceURI === selectedVoiceUri);
@@ -338,8 +479,10 @@ export function StudioView({
   const handleDownloadSrt = () => {
     if (!script.trim()) return;
     const srt = generateSrtContent(script, effectiveWpm, mastering.pauseBetweenLinesMs);
-    const blob = new Blob([srt], { type: 'text/plain;charset=utf-8' });
-    triggerDownload(blob, 'svara_voiceover_subtitles.srt');
+    triggerDownload(
+      new Blob([srt], { type: 'text/plain;charset=utf-8' }),
+      'svara_voiceover_subtitles.srt',
+    );
   };
 
   const handlePresetClick = (presetKey: EqPreset) => {
@@ -363,24 +506,24 @@ export function StudioView({
           </h1>
           <p className="mt-1 text-sm text-[#5B6270] max-w-2xl">
             {locale === 'hinglish'
-              ? 'Apni aawaz record/upload karein, script likhein, aur seedha "Generate in My Voice" dabakar apni aawaz mein WAV audio download karein.'
-              : 'Record or upload your voice sample, enter any script, and generate downloadable WAV audio in your voice—with zero paid API keys.'}
+              ? 'Free cloud GPU par unlimited Hindi + English voice cloning — mobile/browser mein 0 MB model download aur 0 API key.'
+              : 'Unlimited Hindi + English voice cloning on free cloud GPUs—0 MB model download on your phone and zero API keys.'}
           </p>
         </div>
 
         <button
           type="button"
-          onClick={onOpenLocalGuide}
+          onClick={() => setCloudModalOpen(true)}
           className="self-start md:self-auto inline-flex items-center gap-1.5 text-xs font-semibold text-[#121417] underline decoration-[#C7CDD8] underline-offset-4 hover:decoration-[#121417] transition-colors whitespace-nowrap shrink-0"
         >
-          <FileCode2 className="h-3.5 w-3.5" />
-          {locale === 'hinglish' ? 'Free Colab Server Setup' : 'Free Colab Server Setup'}
+          <Cloud className="h-3.5 w-3.5" />
+          {locale === 'hinglish' ? 'Free Cloud GPU Setup' : 'Free Cloud GPU Setup'}
         </button>
       </div>
 
       {/* Main 2-Column Studio Grid */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        {/* Left: Script Editor + Voice Clone Generator */}
+        {/* Left: Script Editor + Cloud Voice Clone */}
         <section className="lg:col-span-8 rounded-xl border border-[#E3E6EC] bg-white overflow-hidden">
           {/* Voice Profile & Engine Bar */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 border-b border-[#E3E6EC] px-6 py-4 bg-[#FAFBFC]">
@@ -390,7 +533,7 @@ export function StudioView({
                   htmlFor="active-profile-select"
                   className="text-xs font-medium text-[#5B6270]"
                 >
-                  {locale === 'hinglish' ? '1. Aapki Saved Voice' : '1. Reference Voice Sample'}
+                  {locale === 'hinglish' ? '1. Aapki Recorded Voice' : '1. Reference Voice Sample'}
                 </label>
                 <div className="flex items-center gap-2">
                   <input
@@ -406,7 +549,7 @@ export function StudioView({
                     disabled={isUploadingQuick}
                     className="text-xs font-medium text-[#121417] hover:underline whitespace-nowrap"
                   >
-                    {isUploadingQuick ? 'Saving...' : 'Upload Audio'}
+                    {isUploadingQuick ? 'Saving...' : 'Upload'}
                   </button>
                   <span className="text-[#D4D9E2]">·</span>
                   <button
@@ -430,8 +573,8 @@ export function StudioView({
                       ? 'Pehle apni aawaz record/upload karein'
                       : 'Record or upload your voice first'
                     : locale === 'hinglish'
-                      ? 'Voice sample chunein...'
-                      : 'Select voice profile...'}
+                      ? 'Apni voice chunein...'
+                      : 'Select your voice...'}
                 </option>
                 {profiles.map((p) => (
                   <option key={p.id} value={p.id}>
@@ -443,50 +586,67 @@ export function StudioView({
 
             <div>
               <label
-                htmlFor="clone-engine-select"
+                htmlFor="cloud-engine-select"
                 className="block text-xs font-medium text-[#5B6270] mb-1.5"
               >
-                {locale === 'hinglish' ? '2. Free AI Clone Engine' : '2. Free AI Clone Engine'}
+                {locale === 'hinglish' ? '2. Free Cloud Engine (0 MB Mobile)' : '2. Free Cloud Engine (0 MB Mobile)'}
               </label>
               <select
-                id="clone-engine-select"
-                value={engineId}
-                onChange={(e) => setEngineId(e.target.value as CloneEngineId)}
+                id="cloud-engine-select"
+                value={cloudMode}
+                onChange={(e) => {
+                  setCloudMode(e.target.value as CloudMode);
+                  setStatusNote(null);
+                }}
                 className="w-full rounded-lg border border-[#D4D9E2] bg-white px-3 py-2 text-sm text-[#121417] focus:border-[#121417] focus:outline-none"
               >
-                {CLONE_ENGINES.map((eng) => (
-                  <option key={eng.id} value={eng.id}>
-                    {eng.label}
-                  </option>
-                ))}
+                <option value="custom">My Free Colab / Kaggle GPU (Unlimited)</option>
+                <option value="public-chatterbox">Public Demo Space (Quick Try · May Queue)</option>
               </select>
             </div>
           </div>
 
-          {/* Custom Free Colab / Local URL Input */}
-          {engineId === 'custom' && (
-            <div className="border-b border-[#E3E6EC] bg-[#F5F6F8] px-6 py-3.5 flex flex-col sm:flex-row sm:items-center gap-3">
-              <label
-                htmlFor="custom-clone-url"
-                className="text-xs font-semibold text-[#121417] whitespace-nowrap shrink-0"
-              >
-                Server URL:
-              </label>
-              <input
-                id="custom-clone-url"
-                type="url"
-                value={customUrl}
-                onChange={(e) => setCustomUrl(e.target.value)}
-                placeholder="https://xxxx.gradio.live  or  http://127.0.0.1:7860"
-                className="flex-1 rounded-lg border border-[#D4D9E2] bg-white px-3 py-2 text-xs font-mono text-[#121417] placeholder:text-[#8E96A4] focus:border-[#121417] focus:outline-none"
-              />
-              <button
-                type="button"
-                onClick={onOpenLocalGuide}
-                className="text-xs font-semibold text-[#C93528] hover:underline whitespace-nowrap shrink-0"
-              >
-                Get Free Link →
-              </button>
+          {/* Cloud Server URL Strip */}
+          {cloudMode === 'custom' && (
+            <div className="border-b border-[#E3E6EC] bg-[#F5F6F8] px-6 py-3.5 space-y-2">
+              <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+                <input
+                  type="url"
+                  value={cloudUrl}
+                  onChange={(e) => {
+                    setCloudUrl(e.target.value);
+                    setUrlTestResult(null);
+                  }}
+                  placeholder="https://xxxx.gradio.live  (Paste free Colab / Kaggle link)"
+                  className="flex-1 rounded-lg border border-[#D4D9E2] bg-white px-3 py-2 text-xs font-mono text-[#121417] placeholder:text-[#8E96A4] focus:border-[#121417] focus:outline-none"
+                />
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => handleTestServer()}
+                    disabled={!cloudUrl.trim() || isTestingUrl}
+                    className="rounded-lg border border-[#D4D9E2] bg-white px-3 py-2 text-xs font-medium text-[#121417] hover:bg-[#EBEEF3] disabled:opacity-45 transition-colors whitespace-nowrap"
+                  >
+                    {isTestingUrl ? 'Testing...' : 'Test'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setCloudModalOpen(true)}
+                    className="rounded-lg bg-[#121417] px-3 py-2 text-xs font-medium text-white hover:bg-[#262B35] transition-colors whitespace-nowrap"
+                  >
+                    Get Free Link
+                  </button>
+                </div>
+              </div>
+              {urlTestResult && (
+                <p
+                  className={`text-xs ${
+                    urlTestResult.ok ? 'text-[#0E7A56] font-medium' : 'text-[#9B2219]'
+                  }`}
+                >
+                  {urlTestResult.message}
+                </p>
+              )}
             </div>
           )}
 
@@ -574,14 +734,14 @@ export function StudioView({
               </div>
             </div>
 
-            {/* Primary Generate in My Voice Action Bar */}
+            {/* Primary Action Bar */}
             <div className="flex flex-wrap items-center gap-3 pt-3 border-t border-[#E3E6EC]">
               {activeProfile ? (
                 <button
                   type="button"
-                  onClick={() => handleGenerateClone()}
+                  onClick={() => handleGenerateInMyVoice()}
                   disabled={!script.trim() || isCloning}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#C93528] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#AD2B20] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#C93528] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#AD2B20] disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
                   {isCloning ? (
                     <Loader2 className="h-4 w-4 animate-spin" />
@@ -593,19 +753,19 @@ export function StudioView({
                       ? 'Audio ban raha hai...'
                       : 'Generating...'
                     : locale === 'hinglish'
-                      ? 'Meri Aawaz Mein Generate Karein'
+                      ? 'Meri Aawaz Mein Voice Banao'
                       : 'Generate in My Voice'}
                 </button>
               ) : (
                 <button
                   type="button"
                   onClick={onOpenProfiles}
-                  className="inline-flex items-center gap-2 rounded-lg bg-[#C93528] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#AD2B20] transition-colors whitespace-nowrap shrink-0"
+                  className="inline-flex items-center gap-2 rounded-lg bg-[#C93528] px-6 py-2.5 text-sm font-semibold text-white hover:bg-[#AD2B20] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
                 >
-                  <Upload className="h-4 w-4" />
+                  <Mic className="h-4 w-4" />
                   {locale === 'hinglish'
                     ? 'Pehle Apni Voice Record / Upload Karein'
-                    : 'Upload or Record Your Voice First'}
+                    : 'Record or Upload Your Voice First'}
                 </button>
               )}
 
@@ -621,10 +781,10 @@ export function StudioView({
                   <Play className="h-3.5 w-3.5" />
                 )}
                 {speechState === 'speaking'
-                  ? t(COPY.studio.pauseSpeech, locale)
+                  ? 'Pause'
                   : speechState === 'paused'
-                    ? t(COPY.studio.resumeSpeech, locale)
-                    : 'Quick Preview'}
+                    ? 'Resume'
+                    : 'System Preview'}
               </button>
 
               {speechState !== 'idle' && (
@@ -645,7 +805,24 @@ export function StudioView({
                   className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4D9E2] bg-white px-3.5 py-2.5 text-xs font-medium text-[#121417] hover:bg-[#F5F6F8] transition-colors whitespace-nowrap shrink-0"
                 >
                   <Mic className="h-3.5 w-3.5" />
-                  Teleprompter Booth
+                  Record Booth
+                </button>
+
+                <input
+                  ref={transformFileInputRef}
+                  type="file"
+                  accept="audio/*"
+                  className="hidden"
+                  onChange={(e) => handleTransformAudio(e.target.files?.[0] || null)}
+                />
+                <button
+                  type="button"
+                  onClick={() => transformFileInputRef.current?.click()}
+                  disabled={isTransforming}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-[#D4D9E2] bg-white px-3.5 py-2.5 text-xs font-medium text-[#121417] hover:bg-[#F5F6F8] disabled:opacity-45 transition-colors whitespace-nowrap shrink-0"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  {isTransforming ? 'Mastering...' : 'Master WAV'}
                 </button>
 
                 <button
@@ -660,10 +837,10 @@ export function StudioView({
               </div>
             </div>
 
-            {/* Live Generation Progress */}
+            {/* Live Cloud Generation Progress */}
             {isCloning && cloneProgress && (
               <div className="rounded-lg bg-[#F5F6F8] border border-[#DCE0E8] p-4 space-y-2">
-                <div className="flex items-center justify-between text-xs font-medium text-[#121417]">
+                <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-[#121417]">
                   <span>{cloneProgress.message}</span>
                   {cloneProgress.totalChunks ? (
                     <span className="font-mono tabular-nums">
@@ -681,9 +858,9 @@ export function StudioView({
                           : cloneProgress.stage === 'connecting'
                             ? '25%'
                             : cloneProgress.stage === 'generating' && cloneProgress.totalChunks
-                              ? `${25 + ((cloneProgress.chunkIndex || 1) / cloneProgress.totalChunks) * 58}%`
+                              ? `${25 + ((cloneProgress.chunkIndex || 1) / cloneProgress.totalChunks) * 60}%`
                               : cloneProgress.stage === 'mastering'
-                                ? '90%'
+                                ? '92%'
                                 : '100%',
                     }}
                   />
@@ -691,55 +868,61 @@ export function StudioView({
               </div>
             )}
 
-            {/* Error State with Helpful One-Click Recovery */}
-            {cloneError && (
-              <div className="rounded-lg border border-[#F5C6C2] bg-[#FEF2F1] p-4 space-y-3 text-xs text-[#7D1D16]">
-                <p className="leading-relaxed">{cloneError}</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  {engineId !== 'tonyassi-xtts' && (
+            {/* Status / Recovery Notice */}
+            {statusNote && (
+              <div
+                className={`rounded-lg px-4 py-3 text-xs leading-relaxed border space-y-2.5 ${
+                  statusNote.tone === 'error'
+                    ? 'bg-[#FEF2F1] border-[#F5C6C2] text-[#7D1D16]'
+                    : 'bg-[#F5F6F8] border-[#DCE0E8] text-[#2A303C]'
+                }`}
+              >
+                <p>{statusNote.text}</p>
+                {statusNote.tone === 'error' && (
+                  <div className="flex flex-wrap items-center gap-2">
                     <button
                       type="button"
-                      onClick={() => handleGenerateClone('tonyassi-xtts')}
+                      onClick={() => setCloudModalOpen(true)}
                       className="rounded-md bg-[#121417] px-3 py-1.5 text-xs font-medium text-white hover:bg-[#262B35] transition-colors whitespace-nowrap"
                     >
-                      Try Backup Space
+                      Open Free Colab / Kaggle Setup
                     </button>
-                  )}
-                  <button
-                    type="button"
-                    onClick={onOpenLocalGuide}
-                    className="rounded-md border border-[#E4ABA6] bg-white px-3 py-1.5 text-xs font-medium text-[#7D1D16] hover:bg-[#FFF8F7] transition-colors whitespace-nowrap"
-                  >
-                    Launch Free Google Colab Server
-                  </button>
-                </div>
+                    {cloudMode === 'custom' && (
+                      <button
+                        type="button"
+                        onClick={() => handleGenerateInMyVoice('public-chatterbox')}
+                        className="rounded-md border border-[#E4ABA6] bg-white px-3 py-1.5 text-xs font-medium text-[#7D1D16] hover:bg-[#FFF8F7] transition-colors whitespace-nowrap"
+                      >
+                        Try Public Demo Space
+                      </button>
+                    )}
+                  </div>
+                )}
               </div>
             )}
 
-            {/* Real Generated Cloned Voice Player Deck */}
-            {clonedResult && (
+            {/* Output Audio Player Deck */}
+            {outputAudio && (
               <div className="rounded-xl bg-[#121418] border border-[#282D36] p-5 space-y-4">
                 <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
-                  <div className="font-semibold text-[#F1F3F7]">
-                    {activeProfile?.name} — Cloned Voiceover Ready
+                  <div className="font-semibold text-[#F1F3F7] truncate">
+                    {outputAudio.title} · {outputAudio.sourceLabel}
                   </div>
                   <div className="flex items-center gap-2 text-[#A3ABBC] font-mono tabular-nums">
-                    <span>{formatDuration(clonedResult.durationSec)}</span>
+                    <span>{formatDuration(outputAudio.durationSec)}</span>
                     <span aria-hidden="true">·</span>
-                    <span>{formatBytes(clonedResult.wavBlob.size)}</span>
-                    <span aria-hidden="true">·</span>
-                    <span>WAV</span>
+                    <span>{formatBytes(outputAudio.wavBlob.size)}</span>
                   </div>
                 </div>
 
-                <div className="flex items-center gap-4">
+                <div className="flex flex-col sm:flex-row sm:items-center gap-4">
                   <button
                     type="button"
-                    onClick={togglePlayClone}
+                    onClick={() => togglePlayOut(compareMode)}
                     className="flex h-11 w-11 items-center justify-center rounded-full bg-[#C93528] text-white hover:bg-[#AD2B20] transition-colors shrink-0"
-                    aria-label={isPlayingClone ? 'Pause cloned voiceover' : 'Play cloned voiceover'}
+                    aria-label={isPlayingOut ? 'Pause audio' : 'Play audio'}
                   >
-                    {isPlayingClone ? (
+                    {isPlayingOut ? (
                       <Pause className="h-4 w-4" />
                     ) : (
                       <Play className="h-4 w-4 ml-0.5" />
@@ -748,29 +931,68 @@ export function StudioView({
 
                   <div className="flex-1 min-w-0">
                     <WaveformView
-                      peaks={clonedResult.waveformPeaks}
-                      progress={clonePlayProgress}
-                      onSeek={handleSeekClone}
+                      peaks={outputAudio.waveformPeaks}
+                      progress={playProgress}
+                      onSeek={(ratio) => {
+                        if (audioRef.current && audioRef.current.duration > 0) {
+                          audioRef.current.currentTime = audioRef.current.duration * ratio;
+                          setPlayProgress(ratio);
+                        }
+                      }}
                       dark
-                      height={48}
+                      height={46}
                     />
+                  </div>
+
+                  <div className="flex items-center gap-1 p-1 rounded-lg bg-[#22262F] shrink-0 self-start sm:self-center">
+                    <button
+                      type="button"
+                      onClick={() => togglePlayOut('raw')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                        compareMode === 'raw'
+                          ? 'bg-white text-[#121417]'
+                          : 'text-[#A3ABBC] hover:text-white'
+                      }`}
+                    >
+                      Raw
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => togglePlayOut('mastered')}
+                      className={`px-2.5 py-1 text-xs font-medium rounded transition-colors ${
+                        compareMode === 'mastered'
+                          ? 'bg-white text-[#121417]'
+                          : 'text-[#A3ABBC] hover:text-white'
+                      }`}
+                    >
+                      Mastered
+                    </button>
                   </div>
                 </div>
 
                 <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#282D36]">
-                  <span className="text-xs text-[#9BA3B4]">
-                    {clonedResult.chunksGenerated > 1
-                      ? `${clonedResult.chunksGenerated} chunks stitched & mastered · Saved in Exports`
-                      : 'Studio mastered · Saved in Exports'}
-                  </span>
+                  <button
+                    type="button"
+                    onClick={handleReapplyFx}
+                    disabled={isTransforming}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-[#C9D0DE] hover:text-white transition-colors"
+                  >
+                    <SlidersHorizontal className="h-3.5 w-3.5" />
+                    Re-Apply Mastering FX
+                  </button>
 
                   <button
                     type="button"
-                    onClick={handleDownloadCloneWav}
+                    onClick={() =>
+                      triggerDownload(
+                        outputAudio.wavBlob,
+                        `${outputAudio.title.toLowerCase().replace(/[^a-z0-9]+/g, '_') || 'voiceover'}.wav`,
+                      )
+                    }
                     className="inline-flex items-center gap-2 rounded-lg bg-white px-4 py-2 text-xs font-semibold text-[#121417] hover:bg-[#E8EBF0] transition-colors whitespace-nowrap shrink-0"
                   >
                     <Download className="h-3.5 w-3.5" />
-                    Download Cloned WAV
+                    Download WAV
                   </button>
                 </div>
               </div>
@@ -778,7 +1000,7 @@ export function StudioView({
           </div>
         </section>
 
-        {/* Right: Voice Clone & Mastering Controls */}
+        {/* Right: Voice Clone & Mastering Rack */}
         <aside className="lg:col-span-4 space-y-5">
           <div className="rounded-xl border border-[#E3E6EC] bg-white p-5 space-y-5">
             <h2 className="text-sm font-bold text-[#121417]">
@@ -815,7 +1037,7 @@ export function StudioView({
             <div className="space-y-4 border-t border-[#E3E6EC] pt-4">
               <div>
                 <div className="flex items-center justify-between text-xs mb-2">
-                  <span className="text-[#5B6270]">Voice Emotion / Expressiveness</span>
+                  <span className="text-[#5B6270]">Voice Emotion</span>
                   <span className="font-mono font-medium text-[#121417] tabular-nums">
                     {expressiveness.toFixed(2)}
                   </span>
@@ -915,7 +1137,7 @@ export function StudioView({
               </div>
             </div>
 
-            {/* Clean Toggle Switches */}
+            {/* Toggle Switches */}
             <div className="space-y-2.5 border-t border-[#E3E6EC] pt-4 text-xs">
               {(
                 [
@@ -941,26 +1163,46 @@ export function StudioView({
             </div>
           </div>
 
-          {/* Info Panel */}
+          {/* Zero Mobile Download Info */}
           <div className="rounded-xl border border-[#E3E6EC] bg-white p-5 space-y-2">
             <h3 className="text-xs font-bold text-[#121417]">
-              {locale === 'hinglish' ? 'Best Quality Tips' : 'Tips for Best Voice Cloning'}
+              {locale === 'hinglish'
+                ? 'Mobile par 0 MB Download'
+                : '0 MB Download on Mobile'}
             </h3>
             <p className="text-xs leading-relaxed text-[#5B6270]">
               {locale === 'hinglish'
-                ? 'Reference voice sample 8 se 20 second ka bilkul shaant kamre mein record karein. Free public Hugging Face Spaces kabhi-kabhi busy ho sakte hain — fast aur unlimited cloning ke liye Free Google Colab link use karein.'
-                : 'Use a clean 8–20 second voice sample with minimal background noise. Public free Spaces may queue occasionally; for fast unlimited voiceovers, paste your own free Google Colab server link.'}
+                ? 'Pura 1.5 GB model Google Colab ya Kaggle ke free cloud GPU par chalta hai. Aapke phone/APK se sirf text aur chhota voice sample jata hai aur seconds mein Hindi + English cloned WAV file wapas aa jati hai — zero API key, zero token limit.'
+                : 'The entire model runs on free Google Colab or Kaggle cloud GPUs—zero heavy downloads on your phone, zero API keys, and unlimited Hindi + English voice cloning.'}
             </p>
             <button
               type="button"
-              onClick={onOpenLocalGuide}
+              onClick={() => setCloudModalOpen(true)}
               className="pt-1 text-xs font-semibold text-[#C93528] hover:underline"
             >
-              {locale === 'hinglish' ? 'Free Google Colab Link Banayein →' : 'Create Free Colab Server →'}
+              {locale === 'hinglish'
+                ? 'Download Colab/Kaggle Notebook (.ipynb) →'
+                : 'Download Colab/Kaggle Notebook (.ipynb) →'}
             </button>
           </div>
         </aside>
       </div>
+
+      <CloudServerModal
+        open={cloudModalOpen}
+        onClose={() => setCloudModalOpen(false)}
+        locale={locale}
+        serverUrl={cloudUrl}
+        onChangeServerUrl={(u) => {
+          setCloudUrl(u);
+          setUrlTestResult(null);
+        }}
+        onSaveAndTest={(u) => {
+          setCloudUrl(u);
+          setCloudMode('custom');
+          handleTestServer(u);
+        }}
+      />
     </div>
   );
 }

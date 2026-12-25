@@ -1,11 +1,9 @@
 import { useEffect, useMemo, useState } from 'react';
 import { BoothView } from './components/BoothView';
 import { ExportsView } from './components/ExportsView';
-import { LocalCloneModal } from './components/LocalCloneModal';
 import { ProfilesView } from './components/ProfilesView';
 import { StudioView } from './components/StudioView';
 import { TextToVoiceView } from './components/TextToVoiceView';
-import { detectScriptLanguage } from './lib/audioEngine';
 import {
   deleteExportRecord,
   deleteVoiceProfile,
@@ -83,7 +81,6 @@ export default function App() {
   const [profiles, setProfiles] = useState<VoiceProfile[]>([]);
   const [exportsList, setExportsList] = useState<ExportRecord[]>([]);
   const [hydrated, setHydrated] = useState(false);
-  const [localGuideOpen, setLocalGuideOpen] = useState(false);
 
   useEffect(() => {
     Promise.all([getAllVoiceProfiles(), getAllExports()])
@@ -248,7 +245,6 @@ export default function App() {
                 onChangeMastering={setMastering}
                 onOpenProfiles={() => setTab('profiles')}
                 onOpenBooth={() => setTab('booth')}
-                onOpenLocalGuide={() => setLocalGuideOpen(true)}
                 onSaveExport={handleSaveExport}
               />
             )}
@@ -313,14 +309,6 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-4">
-            <button
-              type="button"
-              onClick={() => setLocalGuideOpen(true)}
-              className="hover:text-[#121417] underline decoration-[#C7CDD8] underline-offset-4 transition-colors whitespace-nowrap"
-            >
-              {locale === 'hinglish' ? 'Free Local AI Guide' : 'Free Local AI Guide'}
-            </button>
-
             <div className="flex items-center gap-1 p-0.5 rounded-md bg-[#F0F2F5]">
               <button
                 type="button"
@@ -348,15 +336,6 @@ export default function App() {
           </div>
         </div>
       </footer>
-
-      <LocalCloneModal
-        open={localGuideOpen}
-        onClose={() => setLocalGuideOpen(false)}
-        locale={locale}
-        scriptText={script}
-        language={activeProfile?.language || detectScriptLanguage(script)}
-        activeProfile={activeProfile}
-      />
     </div>
   );
 }
